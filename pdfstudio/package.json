@@ -14,8 +14,10 @@
     "dist:linux": "electron-builder --linux"
   },
   "dependencies": {
+    "onnxruntime-node": "^1.31.1",
     "pdf-lib": "^1.17.1",
-    "pdfjs-dist": "^4.10.38"
+    "pdfjs-dist": "^4.10.38",
+    "ppu-paddle-ocr": "^6.11.0"
   },
   "devDependencies": {
     "electron": "^45.7.0",
@@ -25,10 +27,11 @@
     "appId": "fr.titou.pdfstudio",
     "productName": "PDF Studio",
     "directories": { "output": "release" },
+    "files": ["**/*", "!*.pdf"],
     "fileAssociations": [{ "ext": "pdf", "name": "Document PDF", "role": "Editor" }],
-    "win": { "target": "nsis" },
+    "win": { "target": "nsis", "files": ["!node_modules/onnxruntime-node/bin/napi-v6/{darwin,linux}"] },
     "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true },
-    "mac": { "target": "dmg", "category": "public.app-category.productivity" },
-    "linux": { "target": "AppImage", "category": "Office" }
+    "mac": { "target": "dmg", "files": ["!node_modules/onnxruntime-node/bin/napi-v6/{win32,linux}"], "category": "public.app-category.productivity" },
+    "linux": { "target": "AppImage", "files": ["!node_modules/onnxruntime-node/bin/napi-v6/{win32,darwin}"], "category": "Office" }
   }
 }

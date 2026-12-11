@@ -46,6 +46,7 @@ const S = {
   search: { query: '', hits: [], idx: -1 },
   gen: 0,               // génération de rendu (invalide les rendus en cours)
   editing: null,        // id d'annotation en cours d'édition
+  busy: false,          // reconnaissance de texte en cours
 };
 
 const $ = (id) => document.getElementById(id);
@@ -168,6 +169,7 @@ async function openDialog() {
 }
 
 async function openDocument(data, name, path, confirmed = false) {
+  if (S.busy) { status('Reconnaissance du texte en cours…'); return; }
   if (!confirmed && !(await confirmDiscard())) return;
   const bytes = new Uint8Array(data);
   status('Ouverture…', 0);
@@ -1419,6 +1421,207 @@ async function splitPages() {
 }
 
 // ============================================================
+// Reconnaissance de texte (OCR) et export du texte
+// ============================================================
+const OCR_DPI = 200;
+const OCR_MAX_SIDE = 4000; // px
+
+async function pageHasImage(i) {
+  const { OPS } = pdfjsLib;
+  const imageOps = new Set([OPS.paintImageXObject, OPS.paintInlineImageXObject, OPS.paintImageMaskXObject, OPS.paintImageXObjectRepeat]);
+  const ops = await S.proxies[i].getOperatorList();
+  return ops.fnArray.some(fn => imageOps.has(fn));
+}
+
+// Zones (repère de vp) déjà couvertes par du vrai texte
+function textBoxes(tc, vp) {
+  return tc.items.filter(it => it.str?.trim()).map(({ transform: [a, b, c, d, e, f], width }) => {
+    const la = Math.hypot(a, b) || 1;
+    const ux = (a / la) * width, uy = (b / la) * width;
+    const pts = [[e, f], [e + ux, f + uy], [e + c, f + d], [e + ux + c, f + uy + d]].map(p => vp.convertToViewportPoint(p[0], p[1]));
+    const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+    return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
+  });
+}
+
+// Reconnaît une page ; renvoie { lines, vp }, sans le texte que le PDF contient déjà
+async function ocrPage(i) {
+  const page = S.proxies[i];
+  const tc = await getText(i);
+  const hasText = tc.items.some(it => it.str?.trim());
+  if (hasText && !(await pageHasImage(i))) return null;
+
+  const base = page.getViewport({ scale: 1 });
+  const scale = Math.min(OCR_DPI / 72, OCR_MAX_SIDE / Math.max(base.width, base.height));
+  const vp = page.getViewport({ scale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.floor(vp.width);
+  canvas.height = Math.floor(vp.height);
+  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+  const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+  canvas.width = canvas.height = 0;
+
+  const known = textBoxes(tc, vp);
+  const isKnown = ({ x, y, w, h }) => known.some((k) => {
+    const ox = Math.min(x + w, k.x1) - Math.max(x, k.x0);
+    const cy = y + h / 2;
+    return cy >= k.y0 && cy <= k.y1 && ox > 0.5 * Math.min(w, k.x1 - k.x0);
+  });
+  const lines = (await api.ocrPage({ png: new Uint8Array(await blob.arrayBuffer()) }))
+    .map(line => line.filter(seg => !isKnown(seg)))
+    .filter(line => line.length);
+  return { lines, vp };
+}
+
+// Équivalents des symboles absents de la police standard
+const OCR_SYMBOLS = { '●': '•', '∙': '•', '−': '-', '→': '->', '←': '<-', '≤': '<=', '≥': '>=', '≠': '!=' };
+
+// Écrit les lignes reconnues en texte invisible, calé sur l'image
+function writeTextLayer(page, font, { lines, vp }) {
+  const L = window.PDFLib;
+  const key = page.node.newFontDictionary('OCR', font.ref);
+  const ops = [L.pushGraphicsState(), L.beginText(), L.setTextRenderingMode(L.TextRenderingMode.Invisible)];
+  for (const line of lines) {
+    // Même taille et même ligne de base pour toute la ligne : la sélection reste continue
+    const h = line.reduce((m, s) => m + s.h, 0) / line.length;
+    const mid = line.reduce((m, s) => m + s.y + s.h / 2, 0) / line.length;
+    const size = (h * 0.8) / vp.scale;
+    const base = mid + h * 0.27;
+    ops.push(L.setFontAndSize(key, size));
+    for (const [k, s] of line.entries()) {
+      const raw = s.text.replace(/[●∙−→←≤≥≠]/g, c => OCR_SYMBOLS[c]);
+      const text = safeText(font, raw);
+      const natural = font.widthOfTextAtSize(text, size);
+      if (!(natural > 0 && s.w > 0)) continue;
+      const [x, y] = vp.convertToPdfPoint(s.x, base);
+      const [ex, ey] = vp.convertToPdfPoint(s.x + s.w, base);
+      const len = Math.hypot(ex - x, ey - y);
+      const cos = (ex - x) / len, sin = (ey - y) / len; // suit la rotation de la page
+      ops.push(L.setCharacterSqueeze((len / natural) * 100), L.setTextMatrix(cos, sin, -sin, cos, x, y), L.showText(font.encodeText(k < line.length - 1 ? text + ' ' : text)));
+    }
+  }
+  ops.push(L.endText(), L.popGraphicsState());
+  page.pushOperators(...ops);
+}
+
+async function chooseOcrPages() {
+  const all = S.pages.map((_, i) => i);
+  if (all.length === 1) return all;
+  const sel = targetPages();
+  const r = await dialogBox({
+    title: 'Reconnaître le texte (OCR)',
+    body: 'Le texte contenu dans les images deviendra sélectionnable, copiable et cherchable. L’apparence des pages ne change pas.\n\nSi une page est affichée de travers, pivotez-la d’abord.',
+    buttons: [
+      { label: 'Annuler', value: null, cancel: true },
+      { label: sel.length > 1 ? `${sel.length} pages sélectionnées` : `Page ${sel[0] + 1}`, value: 'sel' },
+      { label: `Tout le document (${all.length} pages)`, value: 'all', primary: true },
+    ],
+  });
+  return r === 'all' ? all : r === 'sel' ? sel : null;
+}
+
+async function runOcr() {
+  if (!$('dlg').hidden) return;
+  if (!api) { info('OCR indisponible', 'La reconnaissance de texte fonctionne uniquement dans l’application de bureau.'); return; }
+  if (S.readOnly || !S.lib) { status('Document en lecture seule.'); return; }
+  closeEditors();
+  const targets = await chooseOcrPages();
+  if (!targets) return;
+
+  S.busy = true; // le document ne doit pas changer pendant la reconnaissance
+  let cancelled = false, finished = false, error = null;
+  const results = new Map();
+  const progress = dialogBox({
+    title: 'Reconnaissance du texte…',
+    body: 'Préparation…',
+    buttons: [{ label: 'Annuler', value: 'cancel', cancel: true }],
+  }).then(() => { if (!finished) { cancelled = true; api.ocrStop(); } });
+  try {
+    for (const [k, i] of targets.entries()) {
+      if (cancelled) break;
+      $('dlg-body').textContent = `Page ${i + 1} (${k + 1} sur ${targets.length})`;
+      const r = await ocrPage(i);
+      if (r?.lines.length) results.set(i, r);
+    }
+  } catch (e) {
+    if (!cancelled) console.error(e);
+    error = e;
+  }
+  finished = true;
+  if (!cancelled) $('dlg-buttons').querySelector('button').click();
+  await progress;
+  api.ocrStop();
+  S.busy = false;
+
+  if (cancelled) { status('Reconnaissance annulée.'); return; }
+  if (error) { info('La reconnaissance a échoué', String(error?.message || error)); return; }
+  if (!results.size) { info('Aucun texte ajouté', 'Aucun nouveau texte n’a été trouvé dans les images de ces pages.'); return; }
+
+  let done = false;
+  await pageOp(async () => {
+    const font = await S.lib.embedFont(StandardFonts.Helvetica);
+    for (const [i, r] of results) writeTextLayer(S.lib.getPage(i), font, r);
+    done = true;
+  });
+  if (!done) return;
+  const count = [...results.values()].reduce((n, r) => n + r.lines.flat().reduce((m, seg) => m + seg.text.split(/\s+/).length, 0), 0);
+  const next = await dialogBox({
+    title: 'Texte reconnu',
+    body: `${count} mots reconnus sur ${results.size} page(s). Vous pouvez maintenant les sélectionner, les copier et les rechercher.\n\nRelisez les passages importants : l’OCR peut confondre certains caractères (0 et O, 1 et l). Enregistrez le PDF pour conserver le texte.`,
+    buttons: [
+      { label: 'Exporter en .txt', value: 'export' },
+      { label: 'Fermer', value: null, cancel: true, primary: true },
+    ],
+  });
+  if (next === 'export') await exportText();
+}
+
+// Texte d'une page, en gardant les retraits et les paragraphes
+async function pageText(i) {
+  const vp = S.proxies[i].getViewport({ scale: 1 });
+  const { items } = await getText(i);
+  const lines = [];
+  let line = null;
+  for (const it of items) {
+    if (it.str?.trim()) {
+      const [x, y] = vp.convertToViewportPoint(it.transform[4], it.transform[5]);
+      const h = Math.hypot(it.transform[2], it.transform[3]) || 1;
+      const same = line && Math.abs(y - line.y) < Math.min(h, line.h) * 0.5;
+      if (!same) lines.push(line = { x, y, h, end: x, chars: 0, width: 0, text: '' });
+      const gap = x - line.end;
+      const cw = it.width / it.str.length;
+      if (line.text && gap > cw * 0.3 && !line.text.endsWith(' ')) line.text += ' '.repeat(Math.max(1, Math.min(40, Math.round(gap / cw))));
+      line.text += it.str;
+      line.end = x + it.width;
+      line.chars += it.str.length;
+      line.width += it.width;
+    } else if (it.str && line && !line.text.endsWith(' ')) line.text += ' ';
+  }
+  const left = Math.min(...lines.map(l => l.x));
+  return lines.map((l, k) => {
+    const prev = lines[k - 1];
+    const blank = prev && l.y - prev.y > Math.max(l.h, prev.h) * 1.9 ? '\n' : '';
+    const indent = Math.max(0, Math.min(40, Math.round((l.x - left) / (l.width / l.chars))));
+    return blank + ' '.repeat(indent) + l.text.trimEnd();
+  }).join('\n');
+}
+
+async function exportText() {
+  const texts = [];
+  for (let i = 0; i < S.proxies.length; i++) texts.push(await pageText(i));
+  if (!texts.some(t => t.trim())) {
+    info('Aucun texte à exporter', S.readOnly ? 'Ce document ne contient pas de texte.' : 'Ce document ne contient que des images. Lancez d’abord « Reconnaître le texte (OCR) ».');
+    return;
+  }
+  const text = texts.join('\n\n').replace(/\n/g, '\r\n') + '\r\n';
+  const name = `${baseName()}.txt`;
+  if (api) {
+    const saved = await api.saveText({ text, suggestedName: name });
+    if (saved) status(`Texte exporté : ${saved}`);
+  } else downloadBlob(new TextEncoder().encode(text), name);
+}
+
+// ============================================================
 // Miniatures
 // ============================================================
 async function buildThumbs() {
@@ -1677,9 +1880,12 @@ const actions = {
   deletePages, insertBlank, insertPdf,
   extract: extractPages,
   split: splitPages,
+  ocr: runOcr,
+  exportText,
 };
 
 function doAction(name) {
+  if (S.busy) return;
   const needsDoc = name !== 'open';
   if (needsDoc && !S.pdf) return;
   actions[name]?.();
@@ -1783,4 +1989,4 @@ updateUI();
 setDirty(false);
 
 // Accès pour le débogage / les tests
-window.__pdfStudio = { S, openDocument, buildOutput, actions, setTool };
+window.__pdfStudio = { S, openDocument, buildOutput, actions, setTool, pageText };

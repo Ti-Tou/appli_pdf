@@ -2,6 +2,7 @@
 const { app, BrowserWindow, ipcMain, dialog, Menu, shell } = require('electron');
 const path = require('path');
 const fs = require('fs/promises');
+const ocr = require('./ocr');
 
 let win = null;
 let dirty = false;
@@ -81,6 +82,7 @@ function buildMenu() {
         { label: 'Insérer un PDF…', click: () => send('insertPdf') },
         { label: 'Extraire les pages sélectionnées…', click: () => send('extract') },
         { label: 'Diviser en pages individuelles…', click: () => send('split') },
+        { label: 'Exporter le texte…', click: () => send('exportText') },
         { type: 'separator' },
         isMac ? { role: 'close', label: 'Fermer' } : { role: 'quit', label: 'Quitter' },
       ],
@@ -97,6 +99,7 @@ function buildMenu() {
         { role: 'selectAll', label: 'Tout sélectionner' },
         { type: 'separator' },
         { label: 'Rechercher', accelerator: 'CmdOrCtrl+F', click: () => send('find') },
+        { label: 'Reconnaître le texte (OCR)…', accelerator: 'CmdOrCtrl+Shift+T', click: () => send('ocr') },
       ],
     },
     {
@@ -155,6 +158,19 @@ ipcMain.handle('save-many', async (_e, files) => {
   shell.openPath(dir);
   return dir;
 });
+
+ipcMain.handle('save-text', async (_e, { text, suggestedName }) => {
+  const res = await dialog.showSaveDialog(win, {
+    defaultPath: suggestedName,
+    filters: [{ name: 'Texte', extensions: ['txt'] }],
+  });
+  if (res.canceled) return null;
+  await fs.writeFile(res.filePath, text, 'utf8');
+  return path.basename(res.filePath);
+});
+
+ipcMain.handle('ocr-page', (_e, { png }) => ocr.recognize(png));
+ipcMain.handle('ocr-stop', () => ocr.stop());
 
 ipcMain.on('set-dirty', (_e, value) => { dirty = !!value; if (win) win.setDocumentEdited?.(dirty); });
 ipcMain.on('set-title', (_e, title) => { if (win) win.setTitle(title); });
