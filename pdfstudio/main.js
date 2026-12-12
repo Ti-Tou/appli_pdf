@@ -82,7 +82,17 @@ function buildMenu() {
         { label: 'Insérer un PDF…', click: () => send('insertPdf') },
         { label: 'Extraire les pages sélectionnées…', click: () => send('extract') },
         { label: 'Diviser en pages individuelles…', click: () => send('split') },
-        { label: 'Exporter le texte…', click: () => send('exportText') },
+        {
+          label: 'Convertir en',
+          submenu: [
+            { label: 'Word (.docx)…', click: () => send('toDocx') },
+            { label: 'Images PNG…', click: () => send('toPng') },
+            { label: 'Images JPEG…', click: () => send('toJpeg') },
+            { label: 'Page web (.html)…', click: () => send('toHtml') },
+            { label: 'Texte (.txt)…', click: () => send('toText') },
+          ],
+        },
+        { label: 'Compresser…', click: () => send('compress') },
         { type: 'separator' },
         isMac ? { role: 'close', label: 'Fermer' } : { role: 'quit', label: 'Quitter' },
       ],
@@ -159,18 +169,19 @@ ipcMain.handle('save-many', async (_e, files) => {
   return dir;
 });
 
-ipcMain.handle('save-text', async (_e, { text, suggestedName }) => {
+ipcMain.handle('save-export', async (_e, { data, suggestedName, filter, ext }) => {
   const res = await dialog.showSaveDialog(win, {
     defaultPath: suggestedName,
-    filters: [{ name: 'Texte', extensions: ['txt'] }],
+    filters: [{ name: filter, extensions: [ext] }],
   });
   if (res.canceled) return null;
-  await fs.writeFile(res.filePath, text, 'utf8');
+  await fs.writeFile(res.filePath, Buffer.from(data));
   return path.basename(res.filePath);
 });
 
-ipcMain.handle('ocr-page', (_e, { png }) => ocr.recognize(png));
-ipcMain.handle('ocr-stop', () => ocr.stop());
+ipcMain.handle('ocr-page', (_e, { image, pages }) => ocr.recognize(image, pages));
+ipcMain.handle('ocr-warm-up', (_e, { image }) => { ocr.warmUp(image); });
+ipcMain.handle('ocr-cancel', () => ocr.cancel());
 
 ipcMain.on('set-dirty', (_e, value) => { dirty = !!value; if (win) win.setDocumentEdited?.(dirty); });
 ipcMain.on('set-title', (_e, title) => { if (win) win.setTitle(title); });

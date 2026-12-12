@@ -14,6 +14,7 @@
     "dist:linux": "electron-builder --linux"
   },
   "dependencies": {
+    "docx": "^9.16.2",
     "onnxruntime-node": "^1.31.1",
     "pdf-lib": "^1.17.1",
     "pdfjs-dist": "^4.10.38",

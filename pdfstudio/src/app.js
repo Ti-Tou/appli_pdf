@@ -1,5 +1,8 @@
 // PDF Studio — interface (rendu pdf.js + édition pdf-lib)
 import * as pdfjsLib from '../node_modules/pdfjs-dist/build/pdf.mjs';
+import { canvasToBmp } from './canvas.js';
+import { compressPdf, LEVELS } from './compress.js';
+import { pageText, pageToImage, toDocx, toHtml } from './convert.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc =
   new URL('../node_modules/pdfjs-dist/build/pdf.worker.mjs', import.meta.url).href;
@@ -46,7 +49,7 @@ const S = {
   search: { query: '', hits: [], idx: -1 },
   gen: 0,               // génération de rendu (invalide les rendus en cours)
   editing: null,        // id d'annotation en cours d'édition
-  busy: false,          // reconnaissance de texte en cours
+  busy: false,          // opération longue en cours (OCR, compression, conversion)
 };
 
 const $ = (id) => document.getElementById(id);
@@ -105,6 +108,28 @@ function dialogBox({ title, body = '', input = null, password = false, buttons }
 }
 
 const info = (title, body) => dialogBox({ title, body });
+
+// Opération longue avec fenêtre d'avancement : work({ progress, isCancelled })
+async function withProgress(title, work, onCancel) {
+  S.busy = true; // le document ne doit pas changer pendant ce temps
+  let cancelled = false, finished = false, error = null, value;
+  const dlg = dialogBox({
+    title,
+    body: 'Préparation…',
+    buttons: [{ label: 'Annuler', value: 'cancel', cancel: true }],
+  }).then(() => { if (!finished) { cancelled = true; onCancel?.(); } });
+  try {
+    value = await work({ progress: (msg) => { $('dlg-body').textContent = msg; }, isCancelled: () => cancelled });
+  } catch (e) {
+    if (!cancelled) console.error(e);
+    error = e;
+  }
+  finished = true;
+  if (!cancelled) $('dlg-buttons').querySelector('button').click();
+  await dlg;
+  S.busy = false;
+  return { cancelled, error, value };
+}
 
 function setDirty(v) {
   S.dirty = v;
@@ -169,7 +194,7 @@ async function openDialog() {
 }
 
 async function openDocument(data, name, path, confirmed = false) {
-  if (S.busy) { status('Reconnaissance du texte en cours…'); return; }
+  if (S.busy) { status('Une opération est en cours…'); return; }
   if (!confirmed && !(await confirmDiscard())) return;
   const bytes = new Uint8Array(data);
   status('Ouverture…', 0);
@@ -1421,7 +1446,7 @@ async function splitPages() {
 }
 
 // ============================================================
-// Reconnaissance de texte (OCR) et export du texte
+// Reconnaissance de texte (OCR)
 // ============================================================
 const OCR_DPI = 200;
 const OCR_MAX_SIDE = 4000; // px
@@ -1444,8 +1469,8 @@ function textBoxes(tc, vp) {
   });
 }
 
-// Reconnaît une page ; renvoie { lines, vp }, sans le texte que le PDF contient déjà
-async function ocrPage(i) {
+// Image d'une page pour l'OCR ; null si elle n'a rien à reconnaître
+async function ocrImage(i) {
   const page = S.proxies[i];
   const tc = await getText(i);
   const hasText = tc.items.some(it => it.str?.trim());
@@ -1458,16 +1483,19 @@ async function ocrPage(i) {
   canvas.width = Math.floor(vp.width);
   canvas.height = Math.floor(vp.height);
   await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
-  const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+  const image = canvasToBmp(canvas);
   canvas.width = canvas.height = 0;
+  return { image, known: textBoxes(tc, vp), vp };
+}
 
-  const known = textBoxes(tc, vp);
+// Reconnaît une page ; renvoie { lines, vp }, sans le texte que le PDF contient déjà
+async function ocrPage({ image, known, vp }, pages) {
   const isKnown = ({ x, y, w, h }) => known.some((k) => {
     const ox = Math.min(x + w, k.x1) - Math.max(x, k.x0);
     const cy = y + h / 2;
     return cy >= k.y0 && cy <= k.y1 && ox > 0.5 * Math.min(w, k.x1 - k.x0);
   });
-  const lines = (await api.ocrPage({ png: new Uint8Array(await blob.arrayBuffer()) }))
+  const lines = (await api.ocrPage({ image, pages }))
     .map(line => line.filter(seg => !isKnown(seg)))
     .filter(line => line.length);
   return { lines, vp };
@@ -1504,13 +1532,13 @@ function writeTextLayer(page, font, { lines, vp }) {
   page.pushOperators(...ops);
 }
 
-async function chooseOcrPages() {
+async function choosePages(title, body) {
   const all = S.pages.map((_, i) => i);
   if (all.length === 1) return all;
   const sel = targetPages();
   const r = await dialogBox({
-    title: 'Reconnaître le texte (OCR)',
-    body: 'Le texte contenu dans les images deviendra sélectionnable, copiable et cherchable. L’apparence des pages ne change pas.\n\nSi une page est affichée de travers, pivotez-la d’abord.',
+    title,
+    body,
     buttons: [
       { label: 'Annuler', value: null, cancel: true },
       { label: sel.length > 1 ? `${sel.length} pages sélectionnées` : `Page ${sel[0] + 1}`, value: 'sel' },
@@ -1520,42 +1548,36 @@ async function chooseOcrPages() {
   return r === 'all' ? all : r === 'sel' ? sel : null;
 }
 
-async function runOcr() {
-  if (!$('dlg').hidden) return;
-  if (!api) { info('OCR indisponible', 'La reconnaissance de texte fonctionne uniquement dans l’application de bureau.'); return; }
-  if (S.readOnly || !S.lib) { status('Document en lecture seule.'); return; }
-  closeEditors();
-  const targets = await chooseOcrPages();
-  if (!targets) return;
-
-  S.busy = true; // le document ne doit pas changer pendant la reconnaissance
-  let cancelled = false, finished = false, error = null;
-  const results = new Map();
-  const progress = dialogBox({
-    title: 'Reconnaissance du texte…',
-    body: 'Préparation…',
-    buttons: [{ label: 'Annuler', value: 'cancel', cancel: true }],
-  }).then(() => { if (!finished) { cancelled = true; api.ocrStop(); } });
+// Lance le moteur pendant que l'utilisateur lit la fenêtre de choix
+async function warmUpOcr(i) {
   try {
+    const page = await ocrImage(i);
+    if (page) await api.ocrWarmUp({ image: page.image });
+  } catch (e) { console.warn(e); }
+}
+
+// Ajoute le texte reconnu au document ; renvoie le nombre de mots, 0 en cas d'échec ou d'annulation
+async function recognizePages(targets) {
+  const results = new Map();
+  const { cancelled, error } = await withProgress('Reconnaissance du texte…', async ({ progress, isCancelled }) => {
+    let next = ocrImage(targets[0]);
     for (const [k, i] of targets.entries()) {
-      if (cancelled) break;
-      $('dlg-body').textContent = `Page ${i + 1} (${k + 1} sur ${targets.length})`;
-      const r = await ocrPage(i);
+      progress(`Page ${i + 1} (${k + 1} sur ${targets.length})`);
+      const page = await next;
+      if (isCancelled()) break;
+      // Prépare la page suivante pendant la lecture de celle-ci
+      if (k + 1 < targets.length) {
+        next = ocrImage(targets[k + 1]);
+        next.catch(() => {}); // l'erreur est traitée au tour suivant
+      }
+      const r = page && await ocrPage(page, targets.length);
       if (r?.lines.length) results.set(i, r);
     }
-  } catch (e) {
-    if (!cancelled) console.error(e);
-    error = e;
-  }
-  finished = true;
-  if (!cancelled) $('dlg-buttons').querySelector('button').click();
-  await progress;
-  api.ocrStop();
-  S.busy = false;
+  }, () => api.ocrCancel());
 
-  if (cancelled) { status('Reconnaissance annulée.'); return; }
-  if (error) { info('La reconnaissance a échoué', String(error?.message || error)); return; }
-  if (!results.size) { info('Aucun texte ajouté', 'Aucun nouveau texte n’a été trouvé dans les images de ces pages.'); return; }
+  if (cancelled) { status('Reconnaissance annulée.'); return 0; }
+  if (error) { info('La reconnaissance a échoué', String(error?.message || error)); return 0; }
+  if (!results.size) { info('Aucun texte ajouté', 'Aucun nouveau texte n’a été trouvé dans les images de ces pages.'); return 0; }
 
   let done = false;
   await pageOp(async () => {
@@ -1563,62 +1585,195 @@ async function runOcr() {
     for (const [i, r] of results) writeTextLayer(S.lib.getPage(i), font, r);
     done = true;
   });
-  if (!done) return;
-  const count = [...results.values()].reduce((n, r) => n + r.lines.flat().reduce((m, seg) => m + seg.text.split(/\s+/).length, 0), 0);
+  if (!done) return 0;
+  return [...results.values()].reduce((n, r) => n + r.lines.flat().reduce((m, seg) => m + seg.text.split(/\s+/).length, 0), 0);
+}
+
+async function runOcr() {
+  if (!$('dlg').hidden) return;
+  if (!api) { info('OCR indisponible', 'La reconnaissance de texte fonctionne uniquement dans l’application de bureau.'); return; }
+  if (S.readOnly || !S.lib) { status('Document en lecture seule.'); return; }
+  closeEditors();
+  if (S.pages.length > 2) warmUpOcr(S.current);
+  const targets = await choosePages('Reconnaître le texte (OCR)', 'Le texte contenu dans les images deviendra sélectionnable, copiable et cherchable. L’apparence des pages ne change pas.\n\nSi une page est affichée de travers, pivotez-la d’abord.');
+  if (!targets) return;
+  const words = await recognizePages(targets);
+  if (!words) return;
+
   const next = await dialogBox({
     title: 'Texte reconnu',
-    body: `${count} mots reconnus sur ${results.size} page(s). Vous pouvez maintenant les sélectionner, les copier et les rechercher.\n\nRelisez les passages importants : l’OCR peut confondre certains caractères (0 et O, 1 et l). Enregistrez le PDF pour conserver le texte.`,
+    body: `${words} mots reconnus. Vous pouvez maintenant les sélectionner, les copier et les rechercher.\n\nRelisez les passages importants : l’OCR peut confondre certains caractères (0 et O, 1 et l). Enregistrez le PDF pour conserver le texte.`,
     buttons: [
-      { label: 'Exporter en .txt', value: 'export' },
+      { label: 'Convertir…', value: 'convert' },
       { label: 'Fermer', value: null, cancel: true, primary: true },
     ],
   });
-  if (next === 'export') await exportText();
+  if (next === 'convert') await convert();
 }
 
-// Texte d'une page, en gardant les retraits et les paragraphes
-async function pageText(i) {
-  const vp = S.proxies[i].getViewport({ scale: 1 });
-  const { items } = await getText(i);
-  const lines = [];
-  let line = null;
-  for (const it of items) {
-    if (it.str?.trim()) {
-      const [x, y] = vp.convertToViewportPoint(it.transform[4], it.transform[5]);
-      const h = Math.hypot(it.transform[2], it.transform[3]) || 1;
-      const same = line && Math.abs(y - line.y) < Math.min(h, line.h) * 0.5;
-      if (!same) lines.push(line = { x, y, h, end: x, chars: 0, width: 0, text: '' });
-      const gap = x - line.end;
-      const cw = it.width / it.str.length;
-      if (line.text && gap > cw * 0.3 && !line.text.endsWith(' ')) line.text += ' '.repeat(Math.max(1, Math.min(40, Math.round(gap / cw))));
-      line.text += it.str;
-      line.end = x + it.width;
-      line.chars += it.str.length;
-      line.width += it.width;
-    } else if (it.str && line && !line.text.endsWith(' ')) line.text += ' ';
+// ============================================================
+// Conversion vers d'autres formats
+// ============================================================
+const FORMATS = {
+  docx: { label: 'Word', ext: 'docx', filter: 'Document Word' },
+  png: { label: 'PNG', ext: 'png', filter: 'Image PNG' },
+  jpeg: { label: 'JPEG', ext: 'jpg', filter: 'Image JPEG' },
+  html: { label: 'Page web', ext: 'html', filter: 'Page web' },
+  txt: { label: 'Texte', ext: 'txt', filter: 'Texte' },
+};
+
+// Document tel qu'il serait enregistré, annotations et champs remplis compris
+async function openOutput() {
+  const data = S.readOnly ? S.origBytes.slice() : await buildOutput({ flattenForms: true });
+  return pdfjsLib.getDocument({ data, isEvalSupported: false, password: S.password }).promise;
+}
+
+// Pages sans texte : propose l'OCR. Renvoie false si l'utilisateur annule.
+async function offerOcr() {
+  if (S.readOnly || !api) return true;
+  const empty = [];
+  for (let i = 0; i < S.proxies.length; i++) {
+    if ((await getText(i)).items.some(it => it.str?.trim())) continue;
+    if ((await S.proxies[i].getOperatorList()).fnArray.length) empty.push(i); // ignore les pages blanches
   }
-  const left = Math.min(...lines.map(l => l.x));
-  return lines.map((l, k) => {
-    const prev = lines[k - 1];
-    const blank = prev && l.y - prev.y > Math.max(l.h, prev.h) * 1.9 ? '\n' : '';
-    const indent = Math.max(0, Math.min(40, Math.round((l.x - left) / (l.width / l.chars))));
-    return blank + ' '.repeat(indent) + l.text.trimEnd();
-  }).join('\n');
+  if (!empty.length) return true;
+  if (empty.length > 2) warmUpOcr(empty[0]);
+  const r = await dialogBox({
+    title: 'Ce PDF contient des pages sans texte',
+    body: `${empty.length} page(s) sur ${S.pages.length} ne contiennent que des images ou des dessins de lettres. Pour obtenir du texte modifiable, il faut d’abord le reconnaître (environ 2 secondes par page).\n\nSinon, ces pages seront converties en images, ou laissées vides en format texte.`,
+    buttons: [
+      { label: 'Annuler', value: null, cancel: true },
+      { label: 'Continuer sans', value: 'skip' },
+      { label: 'Reconnaître le texte', value: 'ocr', primary: true },
+    ],
+  });
+  if (r === 'ocr') return (await recognizePages(empty)) > 0;
+  return r === 'skip';
 }
 
-async function exportText() {
-  const texts = [];
-  for (let i = 0; i < S.proxies.length; i++) texts.push(await pageText(i));
-  if (!texts.some(t => t.trim())) {
-    info('Aucun texte à exporter', S.readOnly ? 'Ce document ne contient pas de texte.' : 'Ce document ne contient que des images. Lancez d’abord « Reconnaître le texte (OCR) ».');
+async function convertTo(format, targets, { progress, isCancelled }) {
+  const { ext } = FORMATS[format];
+  const hooks = { onProgress: progress, isCancelled };
+  const pdf = await openOutput();
+  try {
+    if (targets) {
+      const files = [];
+      const digits = String(pdf.numPages).length;
+      for (const [k, i] of targets.entries()) {
+        if (isCancelled()) return null;
+        progress(`Page ${i + 1} (${k + 1} sur ${targets.length})`);
+        const page = await pdf.getPage(i + 1);
+        files.push({ name: `${baseName()}_page${String(i + 1).padStart(digits, '0')}.${ext}`, data: await pageToImage(page, format) });
+        page.cleanup();
+      }
+      return files;
+    }
+    let data;
+    if (format === 'docx') data = await toDocx(pdf, hooks);
+    else if (format === 'html') data = await toHtml(pdf, baseName(), hooks);
+    else {
+      const texts = [];
+      for (let i = 1; i <= pdf.numPages && !isCancelled(); i++) texts.push(await pageText(await pdf.getPage(i)));
+      if (!texts.some(t => t.trim())) throw new Error('Ce document ne contient pas de texte.');
+      data = texts.join('\n\n').replace(/\n/g, '\r\n') + '\r\n';
+    }
+    if (typeof data === 'string') data = new TextEncoder().encode(data);
+    return [{ name: `${baseName()}.${ext}`, data }];
+  } finally { pdf.destroy(); }
+}
+
+async function convert(format = null) {
+  if (!$('dlg').hidden) return;
+  closeEditors();
+  format = format || await dialogBox({
+    title: 'Convertir le PDF',
+    body: 'Word : texte modifiable, avec titres, listes et images. La mise en page est reconstituée et peut différer un peu.\nPNG ou JPEG : une image par page.\nPage web ou texte : le contenu, sans la mise en page exacte.',
+    buttons: [
+      { label: 'Annuler', value: null, cancel: true },
+      ...Object.entries(FORMATS).map(([value, f]) => ({ label: f.label, value, primary: value === 'docx' })),
+    ],
+  });
+  if (!format) return;
+  let targets = null;
+  if (format === 'png' || format === 'jpeg') {
+    targets = await choosePages('Convertir en images', 'Quelles pages convertir ?');
+    if (!targets) return;
+  } else if (!(await offerOcr())) return;
+
+  const { cancelled, error, value: files } = await withProgress('Conversion…', (ctx) => convertTo(format, targets, ctx));
+  if (cancelled) { status('Conversion annulée.'); return; }
+  if (error) { info('La conversion a échoué', String(error?.message || error)); return; }
+
+  try {
+    if (!api) {
+      files.forEach((f, k) => setTimeout(() => downloadBlob(f.data, f.name), k * 250));
+    } else if (files.length > 1) {
+      const dir = await api.saveMany(files);
+      status(dir ? `${files.length} images créées` : 'Conversion non enregistrée.');
+    } else {
+      const { ext, filter } = FORMATS[format];
+      const saved = await api.saveExport({ data: files[0].data, suggestedName: files[0].name, filter, ext });
+      status(saved ? `Converti : ${saved}` : 'Conversion non enregistrée.');
+    }
+  } catch (e) { info('Erreur à l’enregistrement', String(e?.message || e)); }
+}
+
+// ============================================================
+// Compression
+// ============================================================
+function formatSize(n) {
+  const [v, unit] = n < 1e6 ? [n / 1e3, 'Ko'] : [n / 1e6, 'Mo'];
+  return `${v.toLocaleString('fr-FR', { maximumFractionDigits: v < 10 ? 1 : 0 })} ${unit}`;
+}
+
+// Crée une copie allégée ; le document ouvert n'est pas modifié
+async function compress() {
+  if (!$('dlg').hidden) return;
+  if (S.readOnly || !S.lib) { status('Document en lecture seule.'); return; }
+  closeEditors();
+  const level = await dialogBox({
+    title: 'Compresser le PDF',
+    body: 'Crée une copie plus légère en allégeant les images et les tracés. Le texte reste net et sélectionnable, et le document ouvert n’est pas modifié.\n\nLégère : différence à peine visible, bien pour imprimer.\nMoyenne : bien pour l’écran et les e-mails.\nForte : fichier le plus petit, images moins nettes.',
+    buttons: [
+      { label: 'Annuler', value: null, cancel: true },
+      { label: 'Légère', value: 'light' },
+      { label: 'Moyenne', value: 'medium', primary: true },
+      { label: 'Forte', value: 'strong' },
+    ],
+  });
+  if (!level) return;
+
+  const { cancelled, error, value } = await withProgress('Compression…', async ({ progress, isCancelled }) => {
+    const current = await buildOutput();
+    // Fichier intact : on compare à sa taille sur le disque
+    const before = S.dirty || S.undo.length ? current.length : S.origBytes.length;
+    return { before, bytes: await compressPdf(current, LEVELS[level], { onProgress: progress, isCancelled }) };
+  });
+  if (cancelled) { status('Compression annulée.'); return; }
+  if (error) { info('La compression a échoué', String(error?.message || error)); return; }
+  const { before, bytes } = value;
+  const gain = Math.round((1 - bytes.length / before) * 100);
+  if (gain < 1) {
+    info('Rien à gagner', `Ce PDF (${formatSize(before)}) est déjà compact à ce niveau de compression.`);
     return;
   }
-  const text = texts.join('\n\n').replace(/\n/g, '\r\n') + '\r\n';
-  const name = `${baseName()}.txt`;
-  if (api) {
-    const saved = await api.saveText({ text, suggestedName: name });
-    if (saved) status(`Texte exporté : ${saved}`);
-  } else downloadBlob(new TextEncoder().encode(text), name);
+  const next = await dialogBox({
+    title: `${gain} % plus léger`,
+    body: `${formatSize(before)} → ${formatSize(bytes.length)}`,
+    buttons: [
+      { label: 'Annuler', value: null, cancel: true },
+      { label: 'Changer de niveau', value: 'again' },
+      { label: 'Enregistrer la copie…', value: 'save', primary: true },
+    ],
+  });
+  if (next === 'again') { await compress(); return; }
+  if (next !== 'save') return;
+  const name = `${baseName()}_compresse.pdf`;
+  if (!api) { downloadBlob(bytes, name); return; }
+  try {
+    const res = await api.saveFile({ data: bytes, suggestedName: name, saveAs: true });
+    if (res) status(`Copie compressée enregistrée : ${res.name}`);
+  } catch (e) { info('Erreur à l’enregistrement', String(e?.message || e)); }
 }
 
 // ============================================================
@@ -1881,7 +2036,13 @@ const actions = {
   extract: extractPages,
   split: splitPages,
   ocr: runOcr,
-  exportText,
+  compress,
+  convert: () => convert(),
+  toDocx: () => convert('docx'),
+  toPng: () => convert('png'),
+  toJpeg: () => convert('jpeg'),
+  toHtml: () => convert('html'),
+  toText: () => convert('txt'),
 };
 
 function doAction(name) {
@@ -1989,4 +2150,4 @@ updateUI();
 setDirty(false);
 
 // Accès pour le débogage / les tests
-window.__pdfStudio = { S, openDocument, buildOutput, actions, setTool, pageText };
+window.__pdfStudio = { S, openDocument, buildOutput, actions, setTool };
